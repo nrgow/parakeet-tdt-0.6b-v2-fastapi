@@ -32,14 +32,8 @@ THRESH             = 0.60        # stricter prob threshold
 
 def vad_chunk_lowmem(path: pathlib.Path) -> List[pathlib.Path]:
     """Low-memory VAD chunking for non-streaming processing"""
-    import librosa
-    
-    # Get audio file info
-    with sf.SoundFile(path) as snd:
-        file_sr = snd.samplerate
-        duration = len(snd) / file_sr
-        
-    # Initialize VAD iterator
+    # The REST path calls `ensure_mono_16k` first, so this should already be
+    # 16 kHz mono PCM. Keep a small, streaming read here to minimize latency.
     vad_iter = VADIterator(
         vad_model,
         sampling_rate=SAMPLE_RATE,
@@ -52,46 +46,92 @@ def vad_chunk_lowmem(path: pathlib.Path) -> List[pathlib.Path]:
     current_chunk = bytearray()
     chunks = []
     speech_ms = 0
-    
-    # Process audio in chunks
-    for chunk_start in range(0, int(duration * SAMPLE_RATE), STRIPE_FRAMES):
-        # Load audio segment with librosa for format conversion
-        y, _ = librosa.load(
-            path, 
-            sr=SAMPLE_RATE, 
-            offset=chunk_start/SAMPLE_RATE,
-            duration=STRIPE_SEC,
-            mono=True
-        )
-        
-        # Convert to int16
-        audio_int16 = (y * 32767).astype(np.int16)
-        
-        # Process in 512-sample windows
-        for i in range(0, len(audio_int16), 512):
-            window = audio_int16[i:i+512]
-            if len(window) < 512:
+
+    with sf.SoundFile(path) as snd:
+        while True:
+            audio = snd.read(frames=STRIPE_FRAMES, dtype="int16", always_2d=False)
+            if not len(audio):
                 break
-                
-            # Convert to float for VAD
-            window_f32 = window.astype(np.float32) / 32768
-            evt = vad_iter(window_f32)
-            
-            # Add to current chunk
-            current_chunk.extend(window.tobytes())
-            speech_ms += 32
-            
-            # Check if we should finalize chunk
-            if (evt and evt.get("end")) or speech_ms >= MAX_CHUNK_MS:
-                if current_chunk:
-                    chunks.append(_flush(current_chunk))
-                    current_chunk.clear()
-                    speech_ms = 0
+
+            if getattr(audio, "ndim", 1) > 1:
+                audio = audio.mean(axis=1).astype(np.int16)
+
+            audio_f32 = audio.astype("float32") / 32768
+
+            # Feed 512-sample windows
+            for start in range(0, len(audio_f32), 512):
+                window = audio_f32[start:start+512]
+                if len(window) < 512:
+                    break
+                evt = vad_iter(window)
+                current_chunk.extend(audio[start:start+512].tobytes())
+                speech_ms += 32
+
+                if (evt and evt.get("end")) or speech_ms >= MAX_CHUNK_MS:
+                    if current_chunk:
+                        chunks.append(_flush(current_chunk))
+                        current_chunk.clear()
+                        speech_ms = 0
     
     # Finalize last chunk
     if current_chunk:
         chunks.append(_flush(current_chunk))
     
+    return chunks
+
+# -------- in-memory chunking (for low latency) -------------------------------
+def _flush_f32(buf: bytearray) -> np.ndarray:
+    audio_i16 = np.frombuffer(bytes(buf), dtype=np.int16)
+    return audio_i16.astype(np.float32) / 32768.0
+
+
+def vad_chunk_lowmem_tensors(path: pathlib.Path) -> List[np.ndarray]:
+    """
+    VAD chunking that returns in-memory audio tensors (float32 mono @ 16kHz).
+
+    This avoids writing N temporary `.wav` chunk files and is usually faster
+    for latency-sensitive inference when `model.transcribe()` is fed tensors.
+    """
+    vad_iter = VADIterator(
+        vad_model,
+        sampling_rate=SAMPLE_RATE,
+        threshold=THRESH,
+        min_silence_duration_ms=TRAIL_SIL_MS,
+        speech_pad_ms=SPEECH_PAD_MS,
+    )
+
+    chunks: List[np.ndarray] = []
+    buf = bytearray()
+    speech_ms = 0
+
+    with sf.SoundFile(path) as snd:
+        while True:
+            audio = snd.read(frames=STRIPE_FRAMES, dtype="int16", always_2d=False)
+            if not len(audio):
+                break
+
+            if getattr(audio, "ndim", 1) > 1:
+                audio = audio.mean(axis=1).astype(np.int16)
+
+            audio_f32 = audio.astype("float32") / 32768
+
+            for start in range(0, len(audio_f32), 512):
+                window = audio_f32[start:start + 512]
+                if len(window) < 512:
+                    break
+
+                evt = vad_iter(window)
+                buf.extend(audio[start:start + 512].tobytes())
+                speech_ms += 32
+
+                if (evt and evt.get("end")) or speech_ms >= MAX_CHUNK_MS:
+                    if buf:
+                        chunks.append(_flush_f32(buf))
+                        buf.clear()
+                        speech_ms = 0
+
+    if buf:
+        chunks.append(_flush_f32(buf))
     return chunks
 
 # Constants for both chunkers

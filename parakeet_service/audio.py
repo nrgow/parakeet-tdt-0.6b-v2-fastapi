@@ -10,6 +10,7 @@ import tempfile
 
 import torchaudio
 import torchaudio.functional as AF
+import torch
 import soundfile as sf
 import numpy as np
 from fastapi import BackgroundTasks, HTTPException, status
@@ -32,6 +33,12 @@ def convert_audio_streaming(src: Path) -> Tuple[Path, Path]:
             # Create temp output file
             tmp = tempfile.NamedTemporaryFile(delete=False, suffix='.wav')
             dst = Path(tmp.name)
+
+            resampler = None
+            if sr_orig != 16000:
+                # Build once (much faster than calling functional.resample with
+                # kernel creation on every chunk).
+                resampler = torchaudio.transforms.Resample(sr_orig, 16000)
             
             with sf.SoundFile(tmp.name, 'w', samplerate=16000, 
                              channels=1, subtype='PCM_16') as out:
@@ -47,10 +54,9 @@ def convert_audio_streaming(src: Path) -> Tuple[Path, Path]:
                         chunk = np.mean(chunk, axis=1)
                     
                     # Resample if needed
-                    if sr_orig != 16000:
-                        chunk_tensor = torchaudio.tensor(chunk).unsqueeze(0)
-                        chunk = AF.resample(chunk_tensor, sr_orig, 16000)
-                        chunk = chunk.squeeze(0).numpy()
+                    if resampler is not None:
+                        chunk_tensor = torch.from_numpy(chunk).unsqueeze(0)
+                        chunk = resampler(chunk_tensor).squeeze(0).numpy()
                     
                     out.write(chunk)
             

@@ -6,6 +6,7 @@ A production-ready FastAPI service for high-accuracy English speech-to-text usin
 
 - **RESTful transcription**  
   - `POST /transcribe` with multipart audio uploads
+  - `POST /transcribe_no_vad` to bypass server-side VAD chunking
   - Word/character/segment timestamps
   - OpenAI-compatible response schema
 

@@ -1,50 +1,30 @@
 from __future__ import annotations
 import asyncio
-import shutil
 import tempfile
 from pathlib import Path
 from collections import defaultdict
 
-from fastapi import APIRouter, BackgroundTasks, File, HTTPException, Query, UploadFile, status, Request, Form
+from fastapi import APIRouter, BackgroundTasks, File, HTTPException, UploadFile, status, Request, Form
 
 from .audio import ensure_mono_16k, schedule_cleanup
 from .model import _to_builtin
 from .schemas import TranscriptionResponse
-from .config import logger
+from .config import BATCH_SIZE, logger
 
 from parakeet_service.model import reset_fast_path
-from parakeet_service.chunker import vad_chunk_lowmem, vad_chunk_streaming
+from parakeet_service.chunker import vad_chunk_lowmem_tensors
 
 
 router = APIRouter(tags=["speech"])
 
-
-@router.get("/healthz", summary="Liveness/readiness probe")
-def health():
-    return {"status": "ok"}
-
-
-@router.post(
-    "/transcribe",
-    response_model=TranscriptionResponse,
-    summary="Transcribe an audio file",
-)
-@router.post(
-    "/audio/transcriptions",
-    response_model=TranscriptionResponse,
-    summary="Transcribe an audio file",
-)
-async def transcribe_audio(
+async def _transcribe_impl(
     request: Request,
     background_tasks: BackgroundTasks,
-    file: UploadFile = File(..., media_type="audio/*"),
-    include_timestamps: bool = Form(
-        False, description="Return char/word/segment offsets",
-    ),
-    should_chunk: bool = Form(True,
-        description="If true (default), split long audio into "
-                    "~60s VAD-aligned chunks for batching"),
-):
+    file: UploadFile,
+    *,
+    include_timestamps: bool,
+    should_chunk: bool,
+) -> TranscriptionResponse:
     # Create temp file with appropriate extension
     suffix = Path(file.filename or "").suffix or ".wav"
     with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
@@ -62,7 +42,7 @@ async def transcribe_audio(
             with open(mp3_tmp_path, "wb") as f:
                 while True:
                     try:
-                        chunk = await file.read(8192)
+                        chunk = await file.read(1024 * 1024)
                     except asyncio.CancelledError:
                         logger.warning("File upload cancelled during MP3 saving")
                         raise
@@ -83,7 +63,7 @@ async def transcribe_audio(
             with open(tmp_path, "wb") as f:
                 while True:
                     try:
-                        chunk = await file.read(8192)
+                        chunk = await file.read(1024 * 1024)
                     except asyncio.CancelledError:
                         logger.warning("File upload cancelled during processing")
                         raise
@@ -143,18 +123,30 @@ async def transcribe_audio(
         await file.close()
 
     # Process audio to ensure mono 16kHz
-    original, to_model = ensure_mono_16k(tmp_path)
+    original, to_model = await asyncio.to_thread(ensure_mono_16k, tmp_path)
 
-    if should_chunk:
-        # Use low-memory chunker for non-streaming requests
-      chunk_paths = vad_chunk_lowmem(to_model) or [to_model]
+    # Avoid chunking overhead for short inputs (VAD + temp writes dominate).
+    duration_s = None
+    try:
+        import soundfile as sf
+        with sf.SoundFile(to_model) as snd:
+            duration_s = len(snd) / float(snd.samplerate or 1)
+    except Exception:
+        duration_s = None
+
+    do_chunk = should_chunk and (duration_s is None or duration_s > 75)
+    if do_chunk:
+        audio_chunks = await asyncio.to_thread(vad_chunk_lowmem_tensors, to_model)
+        # Fallback to file-based input if chunker returns nothing for some reason.
+        transcribe_input = audio_chunks if audio_chunks else [str(to_model)]
     else:
-        chunk_paths = [to_model]
+        transcribe_input = [str(to_model)]
 
-    logger.info("transcribe(): sending %d chunks to ASR", len(chunk_paths))
+    in_memory = bool(transcribe_input) and not isinstance(transcribe_input[0], str)
+    logger.info("transcribe(): sending %d chunk(s) to ASR (in_memory=%s)", len(transcribe_input), in_memory)
 
     # Clean up all temporary files
-    cleanup_files = [original, to_model] + chunk_paths
+    cleanup_files = [original, to_model]
     if mp3_tmp_path:
         cleanup_files.append(mp3_tmp_path)
     schedule_cleanup(background_tasks, *cleanup_files)
@@ -163,9 +155,11 @@ async def transcribe_audio(
     model = request.app.state.asr_model
 
     try:
-        outs = model.transcribe(
-            [str(p) for p in chunk_paths],
-            batch_size=2,
+        batch_size = min(max(1, BATCH_SIZE), max(1, len(transcribe_input)))
+        outs = await asyncio.to_thread(
+            model.transcribe,
+            transcribe_input,
+            batch_size=batch_size,
             timestamps=include_timestamps,
         )
         if (
@@ -193,7 +187,73 @@ async def transcribe_audio(
     merged_text = " ".join(texts).strip()
     timestamps  = dict(merged) if include_timestamps else None
 
+    logger.info(
+        "Transcription complete (include_timestamps=%s): %s",
+        include_timestamps,
+        merged_text,
+    )
+
     return TranscriptionResponse(text=merged_text, timestamps=timestamps)
+
+
+@router.get("/healthz", summary="Liveness/readiness probe")
+def health():
+    return {"status": "ok"}
+
+
+@router.post(
+    "/transcribe",
+    response_model=TranscriptionResponse,
+    summary="Transcribe an audio file",
+)
+@router.post(
+    "/audio/transcriptions",
+    response_model=TranscriptionResponse,
+    summary="Transcribe an audio file",
+)
+async def transcribe_audio(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., media_type="audio/*"),
+    include_timestamps: bool = Form(
+        False, description="Return char/word/segment offsets",
+    ),
+    should_chunk: bool = Form(True,
+        description="If true (default), split long audio into "
+                    "~60s VAD-aligned chunks for batching"),
+):
+    return await _transcribe_impl(
+        request,
+        background_tasks,
+        file,
+        include_timestamps=include_timestamps,
+        should_chunk=should_chunk,
+    )
+
+
+@router.post(
+    "/transcribe_no_vad",
+    response_model=TranscriptionResponse,
+    summary="Transcribe an audio file (no server-side VAD)",
+)
+@router.post(
+    "/audio/transcriptions_no_vad",
+    response_model=TranscriptionResponse,
+    summary="Transcribe an audio file (no server-side VAD)",
+)
+async def transcribe_audio_no_vad(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    file: UploadFile = File(..., media_type="audio/*"),
+    include_timestamps: bool = Form(False, description="Return char/word/segment offsets"),
+):
+    return await _transcribe_impl(
+        request,
+        background_tasks,
+        file,
+        include_timestamps=include_timestamps,
+        should_chunk=False,
+    )
 
 @router.get("/debug/cfg")
 def show_cfg(request: Request):
